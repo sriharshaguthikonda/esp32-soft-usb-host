@@ -1,0 +1,30 @@
+menu "usbip_bridge"
+
+config C3U_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+
+config C3U_WIFI_PASS
+    string "Wi-Fi password"
+    default ""
+
+config C3U_WIFI2_SSID
+    string "Backup network: SSID (tried if the primary one is unavailable)"
+    default ""
+
+config C3U_WIFI2_PASS
+    string "Backup network: password"
+    default ""
+
+config C3U_HOSTNAME
+    string "Hostname (DHCP only, mDNS is not used)"
+    default "usbip-bridge"
+
+config C3U_WIFI_COUNTRY
+    string "Wi-Fi country code (empty - keep the driver default)"
+    default ""
+    help
+        Two-letter country code, e.g. "DE" or "US". Determines the allowed channels: some access points
+        (for instance a Windows hotspot) may sit on channels 12-13, which the default region does not scan.
+
+endmenu
