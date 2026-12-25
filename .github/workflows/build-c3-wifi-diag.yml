@@ -1,7 +1,7 @@
 name: Build ESP32-C3 Wi-Fi diagnostic
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/c3-diag-enumeration-ota']
     paths:
       - '.github/workflows/build-c3-wifi-diag.yml'
       - 'examples/gamepad_wifi_diag/**'
@@ -22,8 +22,9 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project/examples/gamepad_wifi_diag espressif/idf:v5.5 bash -ec 'idf.py set-target esp32c3 && idf.py build && idf.py merge-bin -o esp32-c3-wifi-diagnostic.bin -f raw'
           mkdir -p dist
           cp examples/gamepad_wifi_diag/build/esp32-c3-wifi-diagnostic.bin dist/
+          cp examples/gamepad_wifi_diag/build/gamepad_wifi_diag.bin dist/
           cp examples/gamepad_wifi_diag/README.md dist/FLASH-INSTRUCTIONS.md
-          (cd dist && sha256sum esp32-c3-wifi-diagnostic.bin > SHA256SUMS.txt)
+          (cd dist && sha256sum esp32-c3-wifi-diagnostic.bin gamepad_wifi_diag.bin > SHA256SUMS.txt)
           git rev-parse HEAD > dist/SOURCE-COMMIT.txt
       - uses: actions/upload-artifact@v4
         with:
