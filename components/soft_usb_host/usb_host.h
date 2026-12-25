@@ -46,6 +46,7 @@ void selftest_init(void); // "st" command: PHY and codec self-tests
 void trace_init(void);    // "trace" command: timed event trace
 void uh_lock(void);
 void uh_unlock(void);
+void uh_stop_sof(void); // stop bus traffic before a diagnostic firmware update
 
 // Transactions (call with uh_lock held).
 int uh_setup(uint8_t addr, const uint8_t setup[8]);

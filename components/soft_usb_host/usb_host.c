@@ -494,7 +494,10 @@ int IRAM_ATTR uh_in(uint8_t addr, uint8_t ep, uint8_t *buf, int maxlen, int *len
     // Pass 1: IN without ACK - learn what the device answers and where the packet ends. The device must
     // repeat the same data. Only a quick parse here (PID and boundaries): the sooner the ACK goes out, the
     // sooner the device starts preparing the next packet.
-    int rx_bits = 24 + 16 + ((maxlen + 2) * 8 * 7 + 5) / 6 + 6;
+    // EP0 discovery can see a larger response before its maximum packet size is known.
+    // Capture a full-size packet at address zero; retain maxlen for the actual copy/check.
+    int capture_len = (addr == 0 && ep == 0) ? 64 : maxlen;
+    int rx_bits = 24 + 16 + ((capture_len + 2) * 8 * 7 + 5) / 6 + 6;
     int rxc = USB_BITS_TO_CLK(rx_bits);
     int clk = R4(txc > rxc ? txc : rxc);
     ub_render(&s_bits, phy_txbuf(), clk);
@@ -511,8 +514,17 @@ int IRAM_ATTR uh_in(uint8_t addr, uint8_t ep, uint8_t *buf, int maxlen, int *len
     if (pr != 0) {
         s_stat_err++;
         if (g_verbose) {
-            uh_printf("  IN pass 1: parse %d\r\n", pr);
-            ub_dump_runs(phy_rxbuf(), clk, 0, 40);
+            uh_printf("  IN pass 1: parse %d (%s), a%u e%u max=%d capture=%d clocks=%d\r\n",
+                      pr, pr == -5 ? "no EOP in window" : pr == -4 ? "bad PID" :
+                      pr == -3 ? "bad SYNC/PID" : pr == -2 ? "short header" : "no response",
+                      (unsigned)addr, (unsigned)ep, maxlen, capture_len, clk);
+            if (addr == 0 && ep == 0) {
+                // Log the beginning and tail, including idle or a missed EOP.
+                ub_dump_runs(phy_rxbuf(), clk, 0, 160);
+                if (clk > 256) ub_dump_runs(phy_rxbuf(), clk, clk - 256, 256);
+            } else {
+                ub_dump_runs(phy_rxbuf(), clk, 0, 40);
+            }
         }
         s_t_total[1] += t1 - t0;
         return UH_EIO;
@@ -857,12 +869,17 @@ int uh_enumerate(void)
 
     uint8_t buf[64];
     int n = 0;
-    uint8_t gd[8] = { 0x80, 6, 0, 1, 0, 0, 64, 0 };
+    // Discover bMaxPacketSize0 with a short request before assuming the EP0 packet size.
+    uint8_t gd[8] = { 0x80, 6, 0, 1, 0, 0, 8, 0 };
     g_dev.mps0 = 8;
     int r = uh_control(0, gd, buf, &n, 500);
     if (r != UH_OK || n < 8) {
         uh_printf("GET_DESCRIPTOR(dev) at address 0: %s, n=%d\r\n", uh_err(r), n);
         return r ? r : UH_EPROTO;
+    }
+    if (buf[7] != 8 && buf[7] != 16 && buf[7] != 32 && buf[7] != 64) {
+        uh_printf("Invalid EP0 max packet size: %u\r\n", (unsigned)buf[7]);
+        return UH_EPROTO;
     }
     g_dev.mps0 = buf[7];
     uh_printf("mps0=%d\r\n", g_dev.mps0);
@@ -934,9 +951,16 @@ static void cmd_reset(int argc, char **argv)
     uh_printf("bus reset done, SOFs running\r\n");
 }
 
+void uh_stop_sof(void)
+{
+    uh_lock();
+    s_running = false;
+    uh_unlock();
+}
+
 static void cmd_stop(int argc, char **argv)
 {
-    s_running = false;
+    uh_stop_sof();
     uh_printf("SOFs stopped\r\n");
 }
 

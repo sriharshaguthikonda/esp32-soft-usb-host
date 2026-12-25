@@ -16,6 +16,11 @@
 #include "nvs_flash.h"
 #include <stdarg.h>
 #include <stdlib.h>
+#include "freertos/event_groups.h"
+#include "driver/gpio.h"
+#include "esp_ota_ops.h"
+#include "esp_app_desc.h"
+#include "esp_system.h"
 
 /* Keep a bounded log in RAM; network I/O never runs in the USB task. */
 #define LOG_CAP 8192
@@ -58,14 +63,89 @@ static esp_err_t get_log(httpd_req_t *req)
     return result;
 }
 
+
+/* OTA is limited to the local AP and requires physical consent on the
+ * C3 Super Mini BOOT switch (GPIO9, active low). Release before reboot. */
+#define OTA_BOOT_GPIO GPIO_NUM_9
+#define OTA_REQUEST (1U << 0)
+#define OTA_PAUSED (1U << 1)
+static EventGroupHandle_t ota_events;
+
+static void pause_for_ota(void)
+{
+    if (!(xEventGroupGetBits(ota_events) & OTA_REQUEST)) return;
+    uh_stop_sof();
+    xEventGroupSetBits(ota_events, OTA_PAUSED);
+    while (xEventGroupGetBits(ota_events) & OTA_REQUEST)
+        vTaskDelay(pdMS_TO_TICKS(20));
+    xEventGroupClearBits(ota_events, OTA_PAUSED);
+}
+
+static esp_err_t post_ota(httpd_req_t *req)
+{
+    char consent[8];
+    if (httpd_req_get_hdr_value_str(req, "X-C3-OTA", consent, sizeof(consent)) != ESP_OK ||
+        strcmp(consent, "1") || gpio_get_level(OTA_BOOT_GPIO) != 0)
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Hold BOOT and click Upload");
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part || req->content_len <= 0 || (size_t)req->content_len > part->size)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid app size or OTA partition");
+    xEventGroupClearBits(ota_events, OTA_PAUSED);
+    xEventGroupSetBits(ota_events, OTA_REQUEST);
+    if (!(xEventGroupWaitBits(ota_events, OTA_PAUSED, pdFALSE, pdTRUE,
+                             pdMS_TO_TICKS(5000)) & OTA_PAUSED)) {
+        xEventGroupClearBits(ota_events, OTA_REQUEST);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "USB did not pause");
+    }
+    esp_ota_handle_t handle;
+    esp_err_t err = esp_ota_begin(part, req->content_len, &handle);
+    if (err == ESP_OK) {
+        char buf[1024];
+        size_t left = req->content_len;
+        while (left) {
+            int got = httpd_req_recv(req, buf, left < sizeof(buf) ? left : sizeof(buf));
+            if (got <= 0) { err = ESP_FAIL; break; }
+            err = esp_ota_write(handle, buf, got);
+            if (err != ESP_OK) break;
+            left -= got;
+        }
+        if (err != ESP_OK) esp_ota_abort(handle);
+        else err = esp_ota_end(handle);
+        if (err == ESP_OK) {
+            esp_app_desc_t next;
+            err = esp_ota_get_partition_description(part, &next);
+            if (err == ESP_OK && strncmp(next.project_name, esp_app_get_description()->project_name,
+                                         sizeof(next.project_name)))
+                err = ESP_ERR_INVALID_ARG;
+        }
+        if (err == ESP_OK) err = esp_ota_set_boot_partition(part);
+    }
+    if (err != ESP_OK) {
+        xEventGroupClearBits(ota_events, OTA_REQUEST);
+        diag_log("OTA failed: %s\n", esp_err_to_name(err));
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+    }
+    httpd_resp_sendstr(req, "Update verified. Release BOOT; rebooting.");
+    /* Wait for release to avoid entering the ROM download mode. */
+    while (gpio_get_level(OTA_BOOT_GPIO) == 0) vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(400));
+    esp_restart();
+    return ESP_OK;
+}
+
 static esp_err_t get_page(httpd_req_t *req)
 {
     static const char page[] =
         "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
         "<title>C3 USB diagnostics</title><style>body{font:16px system-ui;margin:18px}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>"
         "<h2>C3 USB diagnostics</h2><p>Read-only live log. Move sticks or press buttons. <a href='/log'>Raw log</a></p>"
+        "<p>Firmware update (app BIN only): <input id=f type=file accept='.bin'> <button id=u>Upload</button></p>"
+        "<p>Hold BOOT when clicking Upload, then release it. Do not remove power.</p><pre id=s></pre>"
         "<pre id=l>Connecting...</pre><script>"
-        "async function poll(){try{let r=await fetch('/log',{cache:'no-store'});if(!r.ok)throw Error(r.status);"
+        "let updating=false;document.getElementById('u').onclick=async()=>{let f=document.getElementById('f').files[0],s=document.getElementById('s');"
+        "if(!f||!confirm('Upload diagnostic app binary?'))return;updating=true;s.textContent='Uploading...';"
+        "try{let r=await fetch('/ota',{method:'POST',headers:{'X-C3-OTA':'1'},body:f});s.textContent=await r.text();}catch(e){s.textContent=e;}finally{updating=false;}};"
+        "async function poll(){try{if(updating){setTimeout(poll,1000);return;}let r=await fetch('/log',{cache:'no-store'});if(!r.ok)throw Error(r.status);"
         "document.getElementById('l').textContent=await r.text()}catch(e){document.getElementById('l').textContent='Connection lost: '+e}"
         "setTimeout(poll,1000)}poll();</script>";
     httpd_resp_set_type(req, "text/html");
@@ -93,13 +173,21 @@ static void wifi_diag_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    gpio_config_t boot = {.pin_bit_mask=1ULL << OTA_BOOT_GPIO, .mode=GPIO_MODE_INPUT,
+                          .pull_up_en=GPIO_PULLUP_ENABLE, .pull_down_en=GPIO_PULLDOWN_DISABLE,
+                          .intr_type=GPIO_INTR_DISABLE};
+    ESP_ERROR_CHECK(gpio_config(&boot));
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
+    http.recv_wait_timeout = 10;
+    http.stack_size = 8192;
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &http));
     const httpd_uri_t root = {.uri="/", .method=HTTP_GET, .handler=get_page};
     const httpd_uri_t log = {.uri="/log", .method=HTTP_GET, .handler=get_log};
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &root));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &log));
+    const httpd_uri_t ota = {.uri="/ota", .method=HTTP_POST, .handler=post_ota};
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &ota));
 }
 
 static unsigned le16(const uint8_t *p) { return p[0] | ((unsigned)p[1] << 8); }
@@ -108,6 +196,8 @@ void app_main(void)
 {
     log_lock = xSemaphoreCreateMutex();
     configASSERT(log_lock);
+    ota_events = xEventGroupCreate();
+    configASSERT(ota_events);
     wifi_diag_start();
     diag_log("C3 USB full-speed diagnostic (Wi-Fi AP; BLE off).\n");
     uh_console_t console = {.printf=diag_log};
@@ -116,6 +206,7 @@ void app_main(void)
     phy_take_pins();
     vTaskDelay(pdMS_TO_TICKS(10));
     while (1) {
+        pause_for_ota();
         int dp, dm;
         uh_lock();
         phy_lines(&dp, &dm);
@@ -161,7 +252,7 @@ void app_main(void)
         unsigned reports = 0, lost = 0, naks = 0, faults = 0;
         TickType_t last_log = xTaskGetTickCount(), last_sample = last_log - pdMS_TO_TICKS(200);
         TickType_t next = xTaskGetTickCount();
-        while (errors < 20) {
+        while (errors < 20 && !(xEventGroupGetBits(ota_events) & OTA_REQUEST)) {
             uint8_t data[64], pid = 0; int n = 0;
             uh_lock();
             r = uh_in(g_dev.addr, ep, data, g_dev.mps_in[ep], &n, &pid);
@@ -192,7 +283,8 @@ void app_main(void)
             }
             vTaskDelayUntil(&next, pdMS_TO_TICKS(interval));
         }
-        diag_log("Too many USB errors, retrying enumeration\n");
+        if (!(xEventGroupGetBits(ota_events) & OTA_REQUEST))
+            diag_log("Too many USB errors, retrying enumeration\n");
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
