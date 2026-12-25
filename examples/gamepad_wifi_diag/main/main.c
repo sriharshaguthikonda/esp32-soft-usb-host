@@ -67,8 +67,8 @@ static esp_err_t get_log(httpd_req_t *req)
 /* OTA is limited to the local AP and requires physical consent on the
  * C3 Super Mini BOOT switch (GPIO9, active low). Release before reboot. */
 #define OTA_BOOT_GPIO GPIO_NUM_9
-#define OTA_REQUEST BIT0
-#define OTA_PAUSED BIT1
+#define OTA_REQUEST (1U << 0)
+#define OTA_PAUSED (1U << 1)
 static EventGroupHandle_t ota_events;
 
 static void pause_for_ota(void)
@@ -179,6 +179,7 @@ static void wifi_diag_start(void)
     ESP_ERROR_CHECK(gpio_config(&boot));
     httpd_config_t http = HTTPD_DEFAULT_CONFIG();
     http.recv_wait_timeout = 10;
+    http.stack_size = 8192;
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &http));
     const httpd_uri_t root = {.uri="/", .method=HTTP_GET, .handler=get_page};
