@@ -1,7 +1,7 @@
 name: Build ESP32-C3 Bluetooth gamepad
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/c3-ble-bridge-usb-fix']
     paths:
       - '.github/workflows/build-c3-ble.yml'
       - 'examples/gamepad_ble/**'
