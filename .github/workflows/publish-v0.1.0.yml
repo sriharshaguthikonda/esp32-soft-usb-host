@@ -1,0 +1,27 @@
+name: Publish tested C3 firmware v0.1.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.1.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download hardware-tested firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51780416202 -R "$GITHUB_REPOSITORY" -n esp32-c3-xbox-ble -D dist
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          test "$(cat SOURCE-COMMIT.txt)" = e75e91e28984b0a03522266d0c071c2675eca6ab
+          zip ../esp32-c3-xbox-ble-v0.1.0.zip *
+      - name: Publish experimental release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.1.0 esp32-c3-xbox-ble-v0.1.0.zip dist/esp32-c3-xbox-ble.bin dist/SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --target 5fc537c767df18d63af88078d634ccdadc072c8c --title "v0.1.0 - ESP32-C3 USB to BLE gamepad" --prerelease --notes "Experimental first release. Tested with Zebronics wired gamepad in Xbox 360 mode (045e:028e), USB and BLE input working in Windows. Binary from CI commit e75e91e28984b0a03522266d0c071c2675eca6ab. Flash merged BIN at 0x0 using USB with gamepad and external power disconnected. Pair ZEB C3 Xbox. Follow repository wiring instructions; never apply 5 V to GPIO. Native XInput, other controllers, latency, rumble and BLE firmware OTA are not validated. Wi-Fi diagnostic OTA is separate."
