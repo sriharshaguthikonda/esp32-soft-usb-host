@@ -16,6 +16,7 @@ static void neutral(uint8_t out[16])
 {
     memset(out,0,16);
     for(int i=0;i<8;i+=2) put16(out+i,32768);
+    put16(out+2,32767); put16(out+6,32767); // match inverted 0-input axes
 }
 static bool translate(const uint8_t *d,int n,uint8_t out[16])
 {

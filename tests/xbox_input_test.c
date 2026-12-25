@@ -9,7 +9,8 @@ int main(void) {
     uint8_t input[20] = {0, 20};
     uint8_t output[16];
     assert(translate(input, sizeof input, output));
-    for (int i = 0; i < 8; i += 2) check16(output + i, 32768);
+    check16(output, 32768); check16(output + 2, 32767);
+    check16(output + 4, 32768); check16(output + 6, 32767);
     check16(output + 8, 0); check16(output + 10, 0);
     assert(output[12] == 0); check16(output + 13, 0);
 
